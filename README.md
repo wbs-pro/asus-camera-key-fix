@@ -31,8 +31,12 @@ Changing the setting's registry value directly doesn't help: Windows ignores it 
 A script runs hidden at sign-in, as a scheduled task:
 
 1. It waits for the camera key's firmware event (`AsusAtkWmiEvent`, EventID `0x85`). It uses no CPU while waiting.
-2. It immediately writes the new state to the registry value the ASUS helper reads (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\Value`). The helper reads it about 0.7 s after the press, so the popup shows the new state.
-3. It applies the change for real through the same Windows component the Settings app uses (`SettingsHandlers_CapabilityAccess.dll`, setting `SystemSettings_CapabilityAccess_Camera_SystemGlobal`). This takes about 0.2–0.6 s.
+2. It shows the ASUS "Camera On" / "Camera Off" popup at once, by posting the same message the ASUS helper sends to the popup window (`AsusOSD.exe`, window `ATKOSD2`: `WM_COMMAND`, wParam `0x85`, with 1 or 0 in the high word). It also sets the key's LED the way the ASUS helper does (`\\.\ATKACPI`, `DEVS` on device `0x00060079`: 1 = lit, camera off). The popup and LED react about as fast as the microphone key's. Left to itself, the ASUS helper takes 0.35–0.7 s for both.
+3. It writes the new state to the registry value the ASUS helper reads (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\Value`). The helper still shows its own popup a moment later, and this way it shows the same state.
+4. It applies the change for real through the same Windows component the Settings app uses (`SettingsHandlers_CapabilityAccess.dll`, setting `SystemSettings_CapabilityAccess_Camera_SystemGlobal`). This takes about 0.2–0.4 s. It runs on a separate thread that applies only the latest state, so fast repeated presses never queue up. During a burst of presses it waits for a 0.2 s pause first.
+5. ASUS starts its helper twice on every press (at once and about 1.3 s later), and each run sets the LED and popup again. When the key is pressed fast, a run can act on a state that has already changed. Windows also rewrites the registry value while it applies a change. So for 4 s after the last press, a guard checks the LED and the registry value every 40 ms, and puts back anything that was changed.
+
+Measured with all CPU cores at full load and 180 presses, many of them in fast bursts: the popup and LED were updated 2–12 ms after each press, and the LED never showed the wrong state for longer than 20 ms. Everything ended in the right state.
 
 The Windows Hello IR camera and the camera driver are not touched. The state survives restarts, just like the Settings switch.
 
