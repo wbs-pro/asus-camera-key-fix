@@ -80,10 +80,11 @@ Run these from an admin PowerShell:
 
 ## Troubleshooting
 
-- **Log:** `C:\ProgramData\F11CameraToggle\watcher.log`. Each press logs a line such as `Camera key: camera access OFF (220 ms)`.
+- **Log:** `C:\ProgramData\F11CameraToggle\watcher.log`. Each press logs a line such as `Camera key: OFF (popup and LED after 3 ms)`, then `Camera access OFF applied in 340 ms` once Windows has applied it.
 - **Nothing logged when you press the key:** your model may send a different code. Run `tools\Find-AsusKeyEvent.ps1`, press the camera key, and set `$CameraKeyEventId` near the top of `F11CameraToggle.ps1` to the code shown. Then run `Install.ps1` again.
 - **Camera switches but the popup shows the old state:** please open an issue with your model and the log lines.
 - **`Unexpected setting item` in the log:** a Windows update changed the internal Settings interface this tool uses. Please open an issue with your Windows build.
+- **Microphone key shows "muted" but apps still hear you** (not handled by this tool, but easy to fix): the ASUS mic key mutes whichever microphone Windows uses as the *default communications device*. Virtual microphones (NDI Tools, NVIDIA Broadcast, Voicemeeter and others) can take that slot, and then the key mutes a device nothing records from. Open Settings > System > Sound > More sound settings > Recording, right-click your built-in microphone and choose **Set as Default Communication Device**. Muting the built-in microphone also silences virtual microphones that take their sound from it, such as NVIDIA Broadcast.
 
 ## Tested on
 
