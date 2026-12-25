@@ -33,6 +33,19 @@ New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item (Join-Path $src 'F11CameraToggle.ps1') $dest -Force
 Copy-Item (Join-Path $src 'Uninstall.ps1') $dest -Force
 
+# The watcher writes its log as administrator, so only administrators may change the log folder.
+$logDir = Join-Path $env:ProgramData 'F11CameraToggle'
+$dir = New-Item -ItemType Directory -Path $logDir -Force
+if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$logDir is a link to another folder. Remove it and run this again." }
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+$acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+foreach ($r in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {   # SYSTEM, Administrators, Users
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        [Security.Principal.SecurityIdentifier]$r[0], $r[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+}
+Set-Acl -Path $logDir -AclObject $acl
+
 $ps     = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
 # Start from the ASUS meaning, in case an earlier install had the lights inverted.
 & $ps -NoProfile -ExecutionPolicy Bypass -File "$dest\F11CameraToggle.ps1" -Mode ResetLights | Out-Null
