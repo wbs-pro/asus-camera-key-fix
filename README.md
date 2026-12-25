@@ -60,13 +60,28 @@ The Windows Hello IR camera and the camera driver are not touched. The state sur
 
 The files go to `C:\Program Files\F11CameraToggle`. A scheduled task named `F11CameraToggle` starts the script at each sign-in.
 
+## Optional: light on = camera on
+
+ASUS lights the camera and microphone keys when the device is **cut**. If you'd rather have the light on when the camera or microphone is **on**, and off when it is cut, install with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Install.ps1 -InvertLights
+```
+
+Run `Install.ps1` again without `-InvertLights` to go back to the ASUS meaning. In this mode:
+
+- Both keys' lights are inverted. The microphone key itself still works the ASUS way; only its light changes. The light follows Windows' default communications microphone, which is the one the key mutes.
+- The lights also follow changes made in Settings or by apps, within about a second.
+- ASUS's camera key helper (`AsusHotkey.exe -MFCameraCommand`) is closed each time ASUS starts it, because it would set the light the ASUS way and make it blink. The script already shows the popup and sets the light itself. Other ASUS hotkeys and services are not touched.
+- The lights are only inverted while the script runs. Before sign-in, or if the script is stopped, they can have the ASUS meaning, so **don't rely on the light alone** to know that the camera or microphone is cut.
+
 ## Uninstall
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "C:\Program Files\F11CameraToggle\Uninstall.ps1"
 ```
 
-This removes the task and files and turns camera access back **on**. The log in `C:\ProgramData\F11CameraToggle` is kept.
+This removes the task and files, turns camera access back **on** and gives the key lights their ASUS meaning again. The log in `C:\ProgramData\F11CameraToggle` is kept.
 
 ## Other commands
 

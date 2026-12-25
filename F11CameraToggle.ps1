@@ -27,12 +27,19 @@
 #   -Mode On      turn camera access on and exit
 #   -Mode Off     turn camera access off and exit
 #   -Mode Status  print whether camera access is on and exit
-param([ValidateSet('Watch', 'On', 'Off', 'Status')][string]$Mode = 'Watch')
+#   -Mode ResetLights  set the camera and microphone key lights to ASUS's own meaning and exit
+#   -InvertLights (with Watch) light on = camera/microphone on, light off = cut. ASUS does the
+#                 opposite. Covers the microphone key's light too; the key itself stays ASUS's.
+param(
+    [ValidateSet('Watch', 'On', 'Off', 'Status', 'ResetLights')][string]$Mode = 'Watch',
+    [switch]$InvertLights
+)
 
 $ErrorActionPreference = 'Stop'
 $LogDir     = Join-Path $env:ProgramData 'F11CameraToggle'
 $LogFile    = Join-Path $LogDir 'watcher.log'
 $CameraKeyEventId = 0x85   # ASUS camera key; use tools\Find-AsusKeyEvent.ps1 if yours differs
+$MicKeyEventId    = 0x7C   # ASUS microphone key; only used with -InvertLights
 $SettingId  = 'SystemSettings_CapabilityAccess_Camera_SystemGlobal'
 
 Add-Type -TypeDefinition @"
@@ -172,16 +179,21 @@ public static class AsusPopup {
       return 0;
     }
   }
-  const uint DEVS = 0x53564544, DSTS = 0x53545344, CameraLed = 0x00060079;
+  const uint DEVS = 0x53564544, DSTS = 0x53545344;
+  public const uint CameraLed = 0x00060079, MicLed = 0x00040017;
 
-  // Camera key LED: lit = camera off, dark = camera on. Returns a Win32 error, 0 if done.
-  public static int SetLed(bool cameraOn) { uint r; return Atk(DEVS, CameraLed, true, cameraOn ? 0u : 1u, out r); }
+  // ASUS lights a key when its device is cut. Inverted: lit = on, dark = cut.
+  public static bool Inverted;
+  static int LedFor(bool deviceOn) { return deviceOn == Inverted ? 1 : 0; }
 
-  // 1 if the LED is lit, 0 if dark, -1 if it cannot be read.
-  public static int GetLed() {
+  // Sets a key's LED for a device that is on or cut. Returns a Win32 error, 0 if done.
+  public static int SetLed(uint led, bool deviceOn) { uint r; return Atk(DEVS, led, true, (uint)LedFor(deviceOn), out r); }
+
+  // True if the LED can be read and shows the wrong state.
+  public static bool LedWrong(uint led, bool deviceOn) {
     uint r;
-    if (Atk(DSTS, CameraLed, false, 0, out r) != 0 || (r & 0x10000) == 0) return -1;   // bit 16: device present
-    return (int)(r & 1);
+    if (Atk(DSTS, led, false, 0, out r) != 0 || (r & 0x10000) == 0) return false;   // bit 16: device present
+    return (int)(r & 1) != LedFor(deviceOn);
   }
 
   const string MirrorKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
@@ -195,7 +207,67 @@ public static class AsusPopup {
   }
 }
 
-// The key watcher, in three threads:
+// Mute state of the microphone the ASUS mic key mutes: Windows' default communications one.
+public static class Mic {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+  [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IMMDeviceEnumerator {
+    [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IntPtr c);
+    [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice d); }
+  [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IMMDevice {
+    [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+  [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IAudioEndpointVolume {
+    void S3(); void S4(); void S5(); void S6(); void S7(); void S8(); void S9(); void S10(); void S11(); void S12(); void S13();
+    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid g);
+    [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool m); }
+
+  static IMMDeviceEnumerator devices;
+
+  // 1 = muted, 0 = live, -1 = no microphone or not readable.
+  public static int Muted() {
+    IMMDevice d = null; object o = null;
+    try {
+      if (devices == null) devices = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+      if (devices.GetDefaultAudioEndpoint(1, 2, out d) != 0 || d == null) return -1;   // capture, communications
+      Guid iid = typeof(IAudioEndpointVolume).GUID; bool m;
+      if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return -1;
+      return ((IAudioEndpointVolume)o).GetMute(out m) != 0 ? -1 : m ? 1 : 0;
+    } catch { devices = null; return -1; }
+    finally { if (o != null) Marshal.ReleaseComObject(o); if (d != null) Marshal.ReleaseComObject(d); }
+  }
+
+  // Makes the mic key's LED match the microphone.
+  public static void FixLed() {
+    int m = Muted();
+    if (m >= 0 && AsusPopup.LedWrong(AsusPopup.MicLed, m == 0)) AsusPopup.SetLed(AsusPopup.MicLed, m == 0);
+  }
+}
+
+// The helper ASUS starts twice per camera key press. It would set the LED ASUS's way, which
+// shows as two short blinks with inverted lights. The watcher already does all its work.
+public static class CameraHelper {
+  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr buf, int len, out int got);
+
+  static string CommandLine(IntPtr process) {
+    IntPtr buf = Marshal.AllocHGlobal(8192);
+    try {   // class 60 = ProcessCommandLineInformation: a UNICODE_STRING followed by its text
+      int got; if (NtQueryInformationProcess(process, 60, buf, 8192, out got) != 0) return "";
+      return Marshal.PtrToStringUni(Marshal.ReadIntPtr(buf, IntPtr.Size), Marshal.ReadInt16(buf) / 2);
+    } finally { Marshal.FreeHGlobal(buf); }
+  }
+
+  // Closes running camera-key helpers only; AsusHotkey.exe also serves other keys.
+  public static int Close() {
+    int closed = 0;
+    foreach (var p in System.Diagnostics.Process.GetProcessesByName("AsusHotkey")) {
+      using (p) {
+        try { if (CommandLine(p.Handle).Contains("-MFCameraCommand")) { p.Kill(); closed++; } } catch { }   // already gone
+      }
+    }
+    return closed;
+  }
+}
+
+// The key watcher, in three threads (five with inverted lights):
 //  - key events: each press flips the wanted state and updates the popup, LED and registry
 //    mirror at once (a few ms);
 //  - applier: applies the latest wanted state to Windows (0.2-0.4 s per change), so fast
@@ -203,18 +275,30 @@ public static class AsusPopup {
 //  - guard: ASUS starts AsusHotkey.exe twice on every press (at once and ~1.3 s later). Each
 //    reads the mirror and re-sets the popup and LED, and may act on a state that changed
 //    since it read it; Windows also rewrites the mirror while applying. For a few seconds
-//    after the last press, the guard puts the LED, mirror and popup back within 40 ms.
+//    after the last press, the guard puts the LED, mirror and popup back within 40 ms;
+//  - lights (inverted lights only): ASUS sets both LEDs its own way on every key press, so
+//    this puts them back: every 10 ms just after a mic key press, else once a second, which
+//    also covers changes made in Settings or by apps, and waking from sleep;
+//  - helper (inverted lights only): closes AsusHotkey.exe's camera runs before they reach
+//    the LED (0.25 s or more after they start). If one gets through, the guard corrects it.
 public static class KeyWatcher {
   const int DebounceMs = 60;          // the firmware sends one event per press; this only drops doubles
   const int ResyncAfterMs = 5000;     // idle this long: re-read the setting (it may have changed in Settings)
   const int BurstGapMs = 400;         // presses closer than this are a burst...
   const int BurstQuietMs = 200;       // ...applied once the key has been quiet this long
   const int GuardEveryMs = 40;
+  const int GuardEveryInvertedMs = 10;   // AsusHotkey's LED writes are always wrong then: hide them faster
+  const int MicGuardForMs = 1000;
+  const int HelperEveryMs = 25;
+  const int HelperForMs = 3000;       // the 2nd helper starts ~1.3 s after a press
   const int GuardForMs = 4000;        // after the last press or apply; AsusHotkey's 2nd run ends ~2 s after a press
 
   static readonly object gate = new object(), apiLock = new object(), logLock = new object();
   static readonly System.Threading.AutoResetEvent work = new System.Threading.AutoResetEvent(false);
   static readonly System.Threading.AutoResetEvent guardWake = new System.Threading.AutoResetEvent(false);
+  static readonly System.Threading.AutoResetEvent lightWake = new System.Threading.AutoResetEvent(false);
+  static readonly System.Threading.AutoResetEvent helperWake = new System.Threading.AutoResetEvent(false);
+  static uint cameraKey;
   static bool wanted, applied, applying, inBurst;
   static int lastPress, lastActivity, lastApplied;
   static string settingId, logFile;
@@ -232,22 +316,30 @@ public static class KeyWatcher {
 
   static bool ReadSetting() { lock (apiLock) return CameraAccess.Get(settingId); }
 
-  public static void Run(uint eventId, string setting, string log) {
-    settingId = setting; logFile = log;
+  public static void Run(uint eventId, uint micEventId, bool invertLights, string setting, string log) {
+    settingId = setting; logFile = log; cameraKey = eventId;
+    AsusPopup.Inverted = invertLights;
     wanted = applied = ReadSetting();
     lastActivity = lastPress = lastApplied = Environment.TickCount - 2 * ResyncAfterMs;
     new System.Threading.Thread(ApplyLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal }.Start();
     new System.Threading.Thread(GuardLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.Highest }.Start();
+    if (invertLights) {
+      new System.Threading.Thread(LightLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.Highest }.Start();
+      new System.Threading.Thread(HelperLoop) { IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal }.Start();
+    }
     while (true) {
       System.Management.ManagementEventWatcher w = null;
       var stopped = new System.Threading.ManualResetEvent(false);
       try {
         w = new System.Management.ManagementEventWatcher(new System.Management.ManagementScope(@"root\wmi"),
-              new System.Management.WqlEventQuery("SELECT * FROM AsusAtkWmiEvent WHERE EventID = " + eventId));
-        w.EventArrived += (s, e) => OnKey();
+              new System.Management.WqlEventQuery("SELECT * FROM AsusAtkWmiEvent WHERE EventID = " + eventId +
+              (invertLights ? " OR EventID = " + micEventId : "")));
+        w.EventArrived += (s, e) => {
+          if (Convert.ToUInt32(e.NewEvent["EventID"]) == cameraKey) OnKey(); else lightWake.Set();
+        };
         w.Stopped += (s, e) => stopped.Set();
         w.Start();
-        Log("Listening for the camera key (ATK event 0x" + eventId.ToString("X") + ")");
+        Log("Listening for the camera key (ATK event 0x" + eventId.ToString("X") + ")" + (invertLights ? "; key lights inverted (lit = on)" : ""));
         stopped.WaitOne();
         Log("Key event subscription stopped; reconnecting");
       } catch (Exception ex) { Log("Error: " + ex.Message); }
@@ -270,11 +362,11 @@ public static class KeyWatcher {
       }
       wanted = !wanted; now = wanted; lastActivity = t;
       if (!AsusPopup.Show(now)) Log("ASUS popup window not found (is AsusOSD running?)");
-      try { int e = AsusPopup.SetLed(now); if (e != 0) Log("Could not set the camera key LED (error " + e + ")"); }
+      try { int e = AsusPopup.SetLed(AsusPopup.CameraLed, now); if (e != 0) Log("Could not set the camera key LED (error " + e + ")"); }
       catch (Exception ex) { Log("Could not set the camera key LED: " + ex.Message); }
       try { AsusPopup.SetMirror(now); } catch (Exception ex) { Log("Could not pre-write the popup value: " + ex.Message); }
     }
-    work.Set(); guardWake.Set();
+    work.Set(); guardWake.Set(); helperWake.Set();
     Log("Camera key: " + (now ? "ON" : "OFF") + " (popup and LED after " + sw.ElapsedMilliseconds + " ms)");
   }
 
@@ -309,18 +401,20 @@ public static class KeyWatcher {
     while (true) {
       guardWake.WaitOne();
       int ledFixes = 0, mirrorFixes = 0;
+      bool inverted = AsusPopup.Inverted;
       while (true) {
-        System.Threading.Thread.Sleep(GuardEveryMs);
+        System.Threading.Thread.Sleep(inverted ? GuardEveryInvertedMs : GuardEveryMs);
         lock (gate) {   // the same lock as key presses, so a press can't slip in between check and fix
           int t = Environment.TickCount;
           if (!applying && wanted == applied &&
               unchecked(t - lastPress) > GuardForMs && unchecked(t - lastApplied) > GuardForMs) break;
           bool now = wanted;
           try {
-            int led = AsusPopup.GetLed();
-            if (led >= 0 && (led == 1) == now) {   // lit while the camera should be on, or dark while off
-              AsusPopup.SetLed(now); ledFixes++;
-              if (unchecked(t - lastPress) < 2500 && AsusPopup.Visible()) AsusPopup.Show(now);   // same stale helper posted the popup
+            if (AsusPopup.LedWrong(AsusPopup.CameraLed, now)) {
+              AsusPopup.SetLed(AsusPopup.CameraLed, now); ledFixes++;
+              // Normal lights: a stale helper did this, and posted a stale popup too. Inverted:
+              // it only means a helper got through, as each one sets the LED ASUS's way.
+              if (!inverted && unchecked(t - lastPress) < 2500 && AsusPopup.Visible()) AsusPopup.Show(now);
             }
             if (AsusPopup.GetMirror() != now) { AsusPopup.SetMirror(now); mirrorFixes++; }
           } catch { }
@@ -330,6 +424,33 @@ public static class KeyWatcher {
         Log("Guard: put back the LED " + ledFixes + " and the popup value " + mirrorFixes + " time(s) after ASUS/Windows changed them");
     }
   }
+
+  static void HelperLoop() {
+    while (true) {
+      helperWake.WaitOne();
+      while (unchecked(Environment.TickCount - lastPress) < HelperForMs) {
+        try { CameraHelper.Close(); } catch { }
+        System.Threading.Thread.Sleep(HelperEveryMs);
+      }
+    }
+  }
+
+  static void LightLoop() {
+    int micUntil = Environment.TickCount;
+    while (true) {
+      try {
+        Mic.FixLed();
+        lock (gate) {   // soon after a camera key press, the guard looks after the camera LED
+          if (!applying && wanted == applied && unchecked(Environment.TickCount - lastPress) > GuardForMs) {
+            bool on = AsusPopup.GetMirror();
+            if (AsusPopup.LedWrong(AsusPopup.CameraLed, on)) AsusPopup.SetLed(AsusPopup.CameraLed, on);
+          }
+        }
+      } catch (Exception ex) { Log("Lights: " + ex.Message); System.Threading.Thread.Sleep(10000); }
+      bool fast = unchecked(micUntil - Environment.TickCount) > 0;
+      if (lightWake.WaitOne(fast ? 10 : 1000)) micUntil = Environment.TickCount + MicGuardForMs;
+    }
+  }
 }
 "@ -ReferencedAssemblies System.Management
 
@@ -337,7 +458,7 @@ public static class KeyWatcher {
 # its own (later) popup and LED update show the same state.
 function Set-Mirror([bool]$on, [switch]$Popup) {
     if ($Popup -and -not [AsusPopup]::Show($on)) { Write-Log 'ASUS popup window not found (is AsusOSD running?)' }
-    try { $e = [AsusPopup]::SetLed($on); if ($e) { Write-Log "Could not set the camera key LED (error $e)" } }
+    try { $e = [AsusPopup]::SetLed([AsusPopup]::CameraLed, $on); if ($e) { Write-Log "Could not set the camera key LED (error $e)" } }
     catch { Write-Log "Could not set the camera key LED: $($_.Exception.Message)" }
     try { [AsusPopup]::SetMirror($on) }
     catch { Write-Log "Could not pre-write the popup value: $($_.Exception.Message)" }
@@ -352,6 +473,13 @@ function Write-Log([string]$msg) {
 
 if ($Mode -eq 'Status') {
     "Camera access is $(if ([CameraAccess]::Get($SettingId)) {'ON'} else {'OFF'})"
+    return
+}
+
+if ($Mode -eq 'ResetLights') {
+    [void][AsusPopup]::SetLed([AsusPopup]::CameraLed, [CameraAccess]::Get($SettingId))
+    [Mic]::FixLed()
+    'Key lights set to the ASUS meaning (lit = cut)'
     return
 }
 
@@ -374,4 +502,4 @@ if (-not (Get-CimClass -Namespace root\wmi -ClassName AsusAtkWmiEvent -ErrorActi
 # Stay responsive while ASUS's own helper starts up on the same key press.
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'AboveNormal' } catch { }
 
-[KeyWatcher]::Run($CameraKeyEventId, $SettingId, $LogFile)   # runs until the task stops
+[KeyWatcher]::Run($CameraKeyEventId, $MicKeyEventId, [bool]$InvertLights, $SettingId, $LogFile)   # runs until the task stops

@@ -20,7 +20,10 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyCo
 # Turn "Camera access" back on the same way Settings does, so the camera is not left off.
 $script = Join-Path $dest 'F11CameraToggle.ps1'
 if (-not (Test-Path $script)) { $script = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'F11CameraToggle.ps1' }
-if (Test-Path $script) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode On }
+if (Test-Path $script) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode On
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Mode ResetLights   # undo -InvertLights
+}
 
 # Leave the folder before deleting it, in case this script runs from there.
 Set-Location $env:SystemRoot

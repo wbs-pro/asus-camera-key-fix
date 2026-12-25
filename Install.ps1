@@ -2,7 +2,8 @@
 # a sign-in task that runs it elevated, hidden, for the given user. Asks for elevation if needed.
 #   .\Install.ps1                 install for the current user
 #   .\Install.ps1 -User DOMAIN\me install for another account (run from an admin session)
-param([string]$User = "$env:USERDOMAIN\$env:USERNAME")
+#   .\Install.ps1 -InvertLights   key lights on = camera/microphone on (ASUS does the opposite)
+param([string]$User = "$env:USERDOMAIN\$env:USERNAME", [switch]$InvertLights)
 
 $ErrorActionPreference = 'Stop'
 $src  = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -12,7 +13,9 @@ $task = 'F11CameraToggle'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     Write-Host 'Asking for administrator rights...'
-    Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$($MyInvocation.MyCommand.Path)`"", '-User', "`"$User`""
+    $relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$($MyInvocation.MyCommand.Path)`"", '-User', "`"$User`"")
+    if ($InvertLights) { $relaunch += '-InvertLights' }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $relaunch
     return   # the elevated window shows the result
 }
 
@@ -31,9 +34,13 @@ Copy-Item (Join-Path $src 'F11CameraToggle.ps1') $dest -Force
 Copy-Item (Join-Path $src 'Uninstall.ps1') $dest -Force
 
 $ps     = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Start from the ASUS meaning, in case an earlier install had the lights inverted.
+& $ps -NoProfile -ExecutionPolicy Bypass -File "$dest\F11CameraToggle.ps1" -Mode ResetLights | Out-Null
+$lights = if ($InvertLights) { ' -InvertLights' } else { '' }
+
 # conhost --headless keeps a console window from flashing up at sign-in.
 $action = New-ScheduledTaskAction -Execute (Join-Path $env:windir 'System32\conhost.exe') `
-            -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\F11CameraToggle.ps1`""
+            -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\F11CameraToggle.ps1`"$lights"
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $User
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
 $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
